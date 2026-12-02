@@ -56,8 +56,6 @@ internal sealed class RootContext : ContextBase, IDisposable
         }
     }
 
-    internal long GetMiniSectorFreeVersion(uint sectorId) => miniFat?.GetSectorFreeVersion(sectorId) ?? 0;
-
     public FatStream MiniStream
     {
         get

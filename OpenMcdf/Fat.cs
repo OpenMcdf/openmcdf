@@ -12,7 +12,6 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
 {
     private readonly FatSectorEnumerator fatSectorEnumerator;
     private readonly byte[] cachedSectorBuffer;
-    private Dictionary<uint, long>? sectorFreeVersions;
     Sector cachedSector = Sector.EndOfChain;
     private bool isDirty;
 
@@ -21,9 +20,6 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
     public long ShrinkVersion { get; private set; }
 
     public long ExtendVersion { get; private set; }
-
-    public long GetSectorFreeVersion(uint sectorId)
-        => sectorFreeVersions is not null && sectorFreeVersions.TryGetValue(sectorId, out long version) ? version : 0;
 
     public Fat(RootContextSite rootContextSite)
         : base(rootContextSite)
@@ -150,10 +146,7 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
                 ShrinkVersion++;
                 ExtendVersion++;
                 if (value == SectorType.Free)
-                {
-                    sectorFreeVersions ??= new();
-                    sectorFreeVersions[key] = ShrinkVersion;
-                }
+                    ContextSite.RecordFatSectorFree(key);
             }
         }
 

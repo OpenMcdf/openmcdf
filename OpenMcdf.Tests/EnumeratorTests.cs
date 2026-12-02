@@ -1045,6 +1045,91 @@ public sealed class EnumeratorTests
     }
 
     [TestMethod]
+    [DataRow(12 * 512)] // FAT stream
+    [DataRow(12 * 64)] // Mini FAT stream
+    public void CfbStream_SwitchToAfterHeadReuse_PreservesLiveHandleAndRejectsStaleHandle(int initialLength)
+    {
+        using MemoryStream switchedStream = new();
+        using RootStorage root = CreateRoot(initialLength);
+        uint originalStart = root.Context.DirectoryEntries.GetDirectoryEntry(1).StartSectorId;
+
+        using CfbStream staleHandle = root.OpenStream("Stream");
+        using CfbStream peerHandle = root.OpenStream("Stream");
+
+        // Truncate to zero so the head sector is freed
+        peerHandle.SetLength(0);
+        peerHandle.Flush();
+
+        // Keep a live handle open to a new stream that reuses the freed head sector
+        byte[] otherData = Enumerable.Repeat((byte)0xCC, initialLength).ToArray();
+        using CfbStream liveHandle = root.CreateStream("Other");
+        liveHandle.Write(otherData, 0, otherData.Length);
+        liveHandle.Flush();
+
+        uint otherStart = root.Context.DirectoryEntries.GetDirectoryEntry(2).StartSectorId;
+        Assert.AreEqual(originalStart, otherStart);
+
+        // Switching streams replaces RootContext/Fat/MiniFat while keeping open handles on the same RootContextSite
+        root.SwitchTo(switchedStream);
+
+        // The live handle must remain readable after SwitchTo
+        liveHandle.Position = 0;
+        byte[] actual = new byte[initialLength];
+        liveHandle.ReadExactly(actual, 0, actual.Length);
+        CollectionAssert.AreEqual(otherData, actual);
+
+        // The stale handle must remain rejected and not be revived by SwitchTo
+        staleHandle.Position = 0;
+        byte[] staleRead = new byte[64];
+        Assert.ThrowsExactly<FileFormatException>(() => staleHandle.Read(staleRead, 0, staleRead.Length));
+    }
+
+    [TestMethod]
+    [DataRow(12 * 512)] // FAT stream
+    [DataRow(12 * 64)] // Mini FAT stream
+    public void CfbStream_TwoHandles_TruncateAndReuseHead_RejectsStaleWriteAndSetLength(int initialLength)
+    {
+        using RootStorage root = CreateRoot(initialLength);
+        uint originalStart = root.Context.DirectoryEntries.GetDirectoryEntry(1).StartSectorId;
+
+        using CfbStream staleHandle = root.OpenStream("Stream");
+        using CfbStream peerHandle = root.OpenStream("Stream");
+
+        // Peer truncates to zero, freeing the head sector
+        peerHandle.SetLength(0);
+        peerHandle.Flush();
+
+        // Another stream reuses the freed head sector
+        byte[] otherData = Enumerable.Repeat((byte)0xEE, initialLength).ToArray();
+        using (CfbStream other = root.CreateStream("Other"))
+            other.Write(otherData, 0, otherData.Length);
+
+        uint otherStart = root.Context.DirectoryEntries.GetDirectoryEntry(2).StartSectorId;
+        Assert.AreEqual(originalStart, otherStart);
+
+        // Stale handle writes and within-capacity SetLength must be rejected without allocating orphans or publishing the reused head
+        byte[] staleWrite = Enumerable.Repeat((byte)0x11, 64).ToArray();
+        staleHandle.Position = 0;
+        Assert.ThrowsExactly<InvalidOperationException>(() => staleHandle.Write(staleWrite, 0, staleWrite.Length));
+        Assert.ThrowsExactly<InvalidOperationException>(() => staleHandle.SetLength(initialLength - 1));
+        staleHandle.Flush();
+
+        // Stream's directory entry must remain empty and Other's data must be untouched
+        DirectoryEntry streamEntry = root.Context.DirectoryEntries.GetDirectoryEntry(1);
+        Assert.AreEqual(StreamId.NoStream, streamEntry.StartSectorId);
+        Assert.AreEqual(0L, streamEntry.StreamLength);
+
+        using (CfbStream otherVerify = root.OpenStream("Other"))
+        {
+            byte[] actual = new byte[initialLength];
+            otherVerify.ReadExactly(actual, 0, actual.Length);
+            CollectionAssert.AreEqual(otherData, actual);
+        }
+
+        Assert.IsTrue(root.Validate());
+    }
+
+    [TestMethod]
     public void DifatSectorEnumerator_BackwardMoveTo()
     {
         // 16 MB stream requires 2 DIFAT sectors in V3

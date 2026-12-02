@@ -62,7 +62,8 @@ internal sealed class FatStream : Stream
         {
             try
             {
-                Flush();
+                if (!chain.IsHeadInvalidated)
+                    Flush();
             }
             finally
             {
@@ -74,6 +75,12 @@ internal sealed class FatStream : Stream
         base.Dispose(disposing);
     }
 
+    void ThrowIfHeadInvalidated()
+    {
+        if (chain.IsHeadInvalidated)
+            throw new InvalidOperationException("The stream is no longer valid because its sector chain was truncated by another handle.");
+    }
+
     /// <inheritdoc/>
     public override void Flush()
     {
@@ -81,6 +88,7 @@ internal sealed class FatStream : Stream
 
         if (isDirectoryEntryDirty)
         {
+            ThrowIfHeadInvalidated();
             Context.DirectoryEntries.UpdateDirectoryEntry(directoryEntryId, startSectorId, length);
             isDirectoryEntryDirty = false;
         }
@@ -204,6 +212,7 @@ internal sealed class FatStream : Stream
     public override void SetLength(long value)
     {
         this.ThrowIfDisposed(isDisposed);
+        ThrowIfHeadInvalidated();
 
         uint requiredChainLength = (uint)((value + Context.SectorSize - 1) / Context.SectorSize);
         if (value > ChainCapacity)
@@ -219,6 +228,7 @@ internal sealed class FatStream : Stream
     public override void Write(byte[] buffer, int offset, int count)
     {
         this.ThrowIfDisposed(isDisposed);
+        ThrowIfHeadInvalidated();
 
         if (count == 0)
             return;
@@ -315,6 +325,7 @@ internal sealed class FatStream : Stream
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         this.ThrowIfDisposed(isDisposed);
+        ThrowIfHeadInvalidated();
 
         if (buffer.Length == 0)
             return;

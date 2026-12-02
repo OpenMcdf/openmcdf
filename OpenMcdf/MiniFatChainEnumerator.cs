@@ -30,6 +30,7 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
     private long observedShrinkVersion;
     private long observedExtendVersion;
     private long observedHeadFreeVersion;
+    private bool isHeadInvalidated;
 
     public MiniFatChainEnumerator(RootContextSite rootContextSite, uint startSectorId)
         : base(rootContextSite)
@@ -37,7 +38,7 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         startId = startSectorId;
         miniFatEnumerator = new(rootContextSite);
         if (!SectorType.IsFreeOrEndOfChain(startId))
-            observedHeadFreeVersion = Context.GetMiniSectorFreeVersion(startId);
+            observedHeadFreeVersion = ContextSite.GetMiniSectorFreeVersion(startId);
     }
 
     /// <inheritdoc/>
@@ -65,6 +66,21 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
     /// <inheritdoc/>
     object IEnumerator.Current => Current;
 
+    public bool IsHeadInvalidated
+    {
+        get
+        {
+            if (isHeadInvalidated)
+                return true;
+
+            if (SectorType.IsFreeOrEndOfChain(startId))
+                return false;
+
+            SyncWithMiniFat();
+            return isHeadInvalidated;
+        }
+    }
+
     private bool SyncWithMiniFat()
     {
         MiniFat miniFat = Context.MiniFat;
@@ -72,10 +88,11 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         {
             InvalidateCache();
             if (!SectorType.IsFreeOrEndOfChain(startId)
-                && miniFat.GetSectorFreeVersion(startId) != observedHeadFreeVersion)
+                && ContextSite.GetMiniSectorFreeVersion(startId) != observedHeadFreeVersion)
             {
                 startId = StreamId.NoStream;
                 observedHeadFreeVersion = 0;
+                isHeadInvalidated = true;
             }
 
             observedMiniFat = miniFat;
@@ -355,7 +372,7 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         if (SectorType.IsFreeOrEndOfChain(startId))
         {
             startId = Context.MiniFat.Add(miniFatEnumerator, 0);
-            observedHeadFreeVersion = Context.MiniFat.GetSectorFreeVersion(startId);
+            observedHeadFreeVersion = ContextSite.GetMiniSectorFreeVersion(startId);
             RecordAppendedSector(startId);
             chainLength = 1;
         }
