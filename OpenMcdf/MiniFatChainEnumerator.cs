@@ -29,12 +29,15 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
     private MiniFat? observedMiniFat;
     private long observedShrinkVersion;
     private long observedExtendVersion;
+    private long observedHeadFreeVersion;
 
     public MiniFatChainEnumerator(RootContextSite rootContextSite, uint startSectorId)
         : base(rootContextSite)
     {
         startId = startSectorId;
         miniFatEnumerator = new(rootContextSite);
+        if (!SectorType.IsFreeOrEndOfChain(startId))
+            observedHeadFreeVersion = Context.GetMiniSectorFreeVersion(startId);
     }
 
     /// <inheritdoc/>
@@ -68,6 +71,13 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         if (!ReferenceEquals(observedMiniFat, miniFat) || observedShrinkVersion != miniFat.ShrinkVersion)
         {
             InvalidateCache();
+            if (!SectorType.IsFreeOrEndOfChain(startId)
+                && miniFat.GetSectorFreeVersion(startId) != observedHeadFreeVersion)
+            {
+                startId = StreamId.NoStream;
+                observedHeadFreeVersion = 0;
+            }
+
             observedMiniFat = miniFat;
             observedShrinkVersion = miniFat.ShrinkVersion;
             observedExtendVersion = miniFat.ExtendVersion;
@@ -345,6 +355,7 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         if (SectorType.IsFreeOrEndOfChain(startId))
         {
             startId = Context.MiniFat.Add(miniFatEnumerator, 0);
+            observedHeadFreeVersion = Context.MiniFat.GetSectorFreeVersion(startId);
             RecordAppendedSector(startId);
             chainLength = 1;
         }
@@ -419,6 +430,8 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
             observedMiniFat = miniFat;
             observedShrinkVersion = miniFat.ShrinkVersion;
             observedExtendVersion = miniFat.ExtendVersion;
+            if (SectorType.IsFreeOrEndOfChain(startId))
+                observedHeadFreeVersion = 0;
         }
 
 #if DEBUG

@@ -13,11 +13,15 @@ internal sealed class MiniFat : ContextBase, IEnumerable<FatEntry>, IDisposable
     private readonly FatChainEnumerator fatChainEnumerator;
     private readonly int elementsPerSector;
     private readonly byte[] cachedSectorBuffer;
+    private Dictionary<uint, long>? sectorFreeVersions;
     private bool isDirty;
 
     public long ShrinkVersion { get; private set; }
 
     public long ExtendVersion { get; private set; }
+
+    public long GetSectorFreeVersion(uint sectorId)
+        => sectorFreeVersions is not null && sectorFreeVersions.TryGetValue(sectorId, out long version) ? version : 0;
 
     public MiniFat(RootContextSite rootContextSite)
         : base(rootContextSite)
@@ -127,6 +131,11 @@ internal sealed class MiniFat : ContextBase, IEnumerable<FatEntry>, IDisposable
             {
                 ShrinkVersion++;
                 ExtendVersion++;
+                if (value == SectorType.Free)
+                {
+                    sectorFreeVersions ??= new();
+                    sectorFreeVersions[key] = ShrinkVersion;
+                }
             }
         }
 

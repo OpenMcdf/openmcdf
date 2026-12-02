@@ -945,6 +945,106 @@ public sealed class EnumeratorTests
     }
 
     [TestMethod]
+    public void FatChainEnumerator_TwoHandles_TruncateToZeroAndReuseHead()
+    {
+        using RootStorage root = CreateRoot(12 * 512);
+        uint start = GetStartSectorId(root);
+
+        using FatChainEnumerator readHandle = new(root.ContextSite, start);
+        using FatChainEnumerator unreadHandle = new(root.ContextSite, start);
+        using FatChainEnumerator peerHandle = new(root.ContextSite, start);
+
+        Assert.AreEqual(12, readHandle.GetLength());
+        Assert.IsTrue(readHandle.MoveTo(0));
+
+        // Peer truncates the chain to zero, freeing the head sector
+        peerHandle.Shrink(0);
+
+        // Another stream allocates sectors and reuses the freed head sector
+        using (CfbStream other = root.CreateStream("Other"))
+        {
+            byte[] otherData = Enumerable.Repeat((byte)0xAB, 12 * 512).ToArray();
+            other.Write(otherData, 0, otherData.Length);
+        }
+
+        uint otherStart = root.Context.DirectoryEntries.GetDirectoryEntry(2).StartSectorId;
+        Assert.AreEqual(start, otherStart);
+
+        // Both previously-read and unread stale handles must reject the reused head sector
+        Assert.IsFalse(readHandle.MoveTo(0));
+        Assert.IsFalse(readHandle.MoveNext());
+        Assert.AreEqual(0, readHandle.GetLength());
+
+        Assert.IsFalse(unreadHandle.MoveTo(0));
+        Assert.IsFalse(unreadHandle.MoveNext());
+        Assert.AreEqual(0, unreadHandle.GetLength());
+    }
+
+    [TestMethod]
+    public void MiniFatChainEnumerator_TwoHandles_TruncateToZeroAndReuseHead()
+    {
+        using RootStorage root = CreateRoot(12 * 64);
+        uint start = root.Context.DirectoryEntries.GetDirectoryEntry(1).StartSectorId;
+
+        using MiniFatChainEnumerator readHandle = new(root.ContextSite, start);
+        using MiniFatChainEnumerator unreadHandle = new(root.ContextSite, start);
+        using MiniFatChainEnumerator peerHandle = new(root.ContextSite, start);
+
+        Assert.AreEqual(12, readHandle.GetLength());
+        Assert.IsTrue(readHandle.MoveTo(0));
+
+        // Peer truncates the chain to zero, freeing the head mini sector
+        peerHandle.Shrink(0);
+
+        // Another mini stream allocates mini sectors and reuses the freed head mini sector
+        using (CfbStream other = root.CreateStream("OtherMini"))
+        {
+            byte[] otherData = Enumerable.Repeat((byte)0xCD, 12 * 64).ToArray();
+            other.Write(otherData, 0, otherData.Length);
+        }
+
+        uint otherStart = root.Context.DirectoryEntries.GetDirectoryEntry(2).StartSectorId;
+        Assert.AreEqual(start, otherStart);
+
+        // Both previously-read and unread stale handles must reject the reused head mini sector
+        Assert.IsFalse(readHandle.MoveTo(0));
+        Assert.IsFalse(readHandle.MoveNext());
+        Assert.AreEqual(0, readHandle.GetLength());
+
+        Assert.IsFalse(unreadHandle.MoveTo(0));
+        Assert.IsFalse(unreadHandle.MoveNext());
+        Assert.AreEqual(0, unreadHandle.GetLength());
+    }
+
+    [TestMethod]
+    [DataRow(12 * 512)] // FAT stream
+    [DataRow(12 * 64)] // Mini FAT stream
+    public void CfbStream_TwoHandles_TruncateToZeroAndReuseHeadDoesNotReadOtherStream(int initialLength)
+    {
+        using RootStorage root = CreateRoot(initialLength);
+
+        using CfbStream handle1 = root.OpenStream("Stream");
+        using CfbStream handle2 = root.OpenStream("Stream");
+
+        // Handle 1 reads to the end, then seeks back to offset 0
+        byte[] buffer = new byte[initialLength];
+        handle1.ReadExactly(buffer, 0, buffer.Length);
+        handle1.Position = 0;
+
+        // Handle 2 truncates the stream to zero, and another stream reuses the freed head sector
+        handle2.SetLength(0);
+        using (CfbStream other = root.CreateStream("Other"))
+        {
+            byte[] otherData = Enumerable.Repeat((byte)0xEE, initialLength).ToArray();
+            other.Write(otherData, 0, otherData.Length);
+        }
+
+        // Reading from offset 0 through handle 1 must fail instead of exposing Other's data
+        byte[] readBuffer = new byte[64];
+        Assert.ThrowsExactly<FileFormatException>(() => handle1.Read(readBuffer, 0, readBuffer.Length));
+    }
+
+    [TestMethod]
     public void DifatSectorEnumerator_BackwardMoveTo()
     {
         // 16 MB stream requires 2 DIFAT sectors in V3
