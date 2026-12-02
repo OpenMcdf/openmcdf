@@ -9,6 +9,7 @@ namespace OpenMcdf;
 internal static class SectorDataCache
 {
     static readonly ConcurrentDictionary<int, byte[]> FreeFatSectorData = new(1, 2);
+    static readonly ConcurrentDictionary<int, byte[]> UnallocatedDirectorySectorData = new(1, 2);
 
     public static byte[] GetFatEntryData(int sectorSize)
     {
@@ -19,5 +20,10 @@ internal static class SectorDataCache
             uintSpan.Fill(SectorType.Free);
             return data;
         });
+    }
+
+    public static byte[] GetUnallocatedDirectorySectorData(int sectorSize)
+    {
+        return UnallocatedDirectorySectorData.GetOrAdd(sectorSize, static size => new byte[size]);
     }
 }
