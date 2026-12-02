@@ -17,6 +17,10 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
 
     public Func<FatEntry, bool> IsUsed { get; }
 
+    public long ShrinkVersion { get; private set; }
+
+    public long ExtendVersion { get; private set; }
+
     public Fat(RootContextSite rootContextSite)
         : base(rootContextSite)
     {
@@ -127,8 +131,23 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
             return false;
 
         Span<byte> slice = cachedSectorBuffer.AsSpan((int)elementIndex * sizeof(uint));
+        uint previousValue = BinaryPrimitives.ReadUInt32LittleEndian(slice);
         BinaryPrimitives.WriteUInt32LittleEndian(slice, value);
         isDirty = true;
+
+        if (previousValue != value && previousValue != SectorType.Free)
+        {
+            if (previousValue == SectorType.EndOfChain && value <= SectorType.Maximum)
+            {
+                ExtendVersion++;
+            }
+            else
+            {
+                ShrinkVersion++;
+                ExtendVersion++;
+            }
+        }
+
         return true;
     }
 

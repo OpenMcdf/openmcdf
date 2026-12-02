@@ -26,6 +26,10 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
     private uint power = 1;
     private uint slow = uint.MaxValue;
 
+    private MiniFat? observedMiniFat;
+    private long observedShrinkVersion;
+    private long observedExtendVersion;
+
     public MiniFatChainEnumerator(RootContextSite rootContextSite, uint startSectorId)
         : base(rootContextSite)
     {
@@ -58,9 +62,44 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
     /// <inheritdoc/>
     object IEnumerator.Current => Current;
 
+    private bool SyncWithMiniFat()
+    {
+        MiniFat miniFat = Context.MiniFat;
+        if (!ReferenceEquals(observedMiniFat, miniFat) || observedShrinkVersion != miniFat.ShrinkVersion)
+        {
+            InvalidateCache();
+            observedMiniFat = miniFat;
+            observedShrinkVersion = miniFat.ShrinkVersion;
+            observedExtendVersion = miniFat.ExtendVersion;
+            return true;
+        }
+
+        if (observedExtendVersion != miniFat.ExtendVersion)
+        {
+            endReached = false;
+            length = -1;
+            observedExtendVersion = miniFat.ExtendVersion;
+        }
+
+        return false;
+    }
+
     /// <inheritdoc/>
     public bool MoveNext()
     {
+        bool wasStarted = started;
+        uint previousIndex = index;
+        if (SyncWithMiniFat() && wasStarted)
+        {
+            if (previousIndex == uint.MaxValue)
+            {
+                started = true;
+                return false;
+            }
+
+            return MoveTo(previousIndex + 1);
+        }
+
         if (!started)
         {
             started = true;
@@ -180,6 +219,7 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
             frontierCurrent = sectorId;
             checkpoints.Add(0, sectorId);
             length = 1;
+            observedExtendVersion = Context.MiniFat.ExtendVersion;
             return;
         }
 
@@ -196,6 +236,7 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         checkpoints.Add(frontierIndex, sectorId);
         endReached = true;
         length = (long)frontierIndex + 1;
+        observedExtendVersion = Context.MiniFat.ExtendVersion;
     }
 
     private void EnsureEndReached()
@@ -222,6 +263,8 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
     /// <returns>true if the enumerator was successfully advanced to the given index.</returns>
     public bool MoveTo(uint index)
     {
+        SyncWithMiniFat();
+
         if (started && this.index == index)
             return true;
 
@@ -284,6 +327,8 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
 
     public long GetLength()
     {
+        SyncWithMiniFat();
+
         if (length == -1)
             EnsureEndReached();
 
@@ -336,35 +381,44 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
         if (chainLength <= requiredChainLength)
             throw new ArgumentException("The chain is already shorter than required.", nameof(requiredChainLength));
 
-        Reset();
-
         try
         {
-            uint lastId = current;
-            while (MoveNext())
-            {
-                if (lastId <= SectorType.Maximum)
-                {
-                    if (index == requiredChainLength)
-                        Context.MiniFat[lastId] = SectorType.EndOfChain;
-                    else if (index > requiredChainLength)
-                        Context.MiniFat[lastId] = SectorType.Free;
-                }
-
-                lastId = current;
-            }
-
-            if (lastId <= SectorType.Maximum)
-                Context.MiniFat[lastId] = SectorType.Free;
-
             if (requiredChainLength == 0)
             {
+                uint sectorId = startId;
+                while (!SectorType.IsFreeOrEndOfChain(sectorId))
+                {
+                    uint nextId = Context.MiniFat[sectorId];
+                    Context.MiniFat[sectorId] = SectorType.Free;
+                    sectorId = nextId;
+                }
+
                 startId = StreamId.NoStream;
+            }
+            else
+            {
+                bool ok = MoveTo(requiredChainLength - 1);
+                Debug.Assert(ok);
+
+                uint newTailId = current;
+                uint sectorId = Context.MiniFat[newTailId];
+                Context.MiniFat[newTailId] = SectorType.EndOfChain;
+
+                while (!SectorType.IsFreeOrEndOfChain(sectorId))
+                {
+                    uint nextId = Context.MiniFat[sectorId];
+                    Context.MiniFat[sectorId] = SectorType.Free;
+                    sectorId = nextId;
+                }
             }
         }
         finally
         {
             InvalidateCache();
+            MiniFat miniFat = Context.MiniFat;
+            observedMiniFat = miniFat;
+            observedShrinkVersion = miniFat.ShrinkVersion;
+            observedExtendVersion = miniFat.ExtendVersion;
         }
 
 #if DEBUG
