@@ -128,6 +128,20 @@ public sealed class CfbBinaryReaderTests
     }
 
     [TestMethod]
+    [DataRow(48, SectorType.Fat)] // FirstDirectorySectorId
+    [DataRow(48, SectorType.Difat)]
+    [DataRow(60, SectorType.Fat)] // FirstMiniFatSectorId
+    [DataRow(60, SectorType.Difat)]
+    [DataRow(68, SectorType.Fat)] // FirstDifatSectorId
+    [DataRow(68, SectorType.Difat)]
+    public void ReadHeader_ReservedFirstSectorIdThrowsFileFormatException(int offset, uint reservedId)
+    {
+        byte[] bytes = ReadHeaderBytes("TestStream_v3_0.cfs");
+        BitConverter.GetBytes(reservedId).CopyTo(bytes, offset);
+        Assert.ThrowsExactly<FileFormatException>(() => ReadHeader(bytes));
+    }
+
+    [TestMethod]
     public void ReadStorageType_Invalid()
     {
         using MemoryStream stream = new([3]);

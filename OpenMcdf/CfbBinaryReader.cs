@@ -71,13 +71,16 @@ internal sealed class CfbBinaryReader : BinaryReader
         header.DirectorySectorCount = ReadUInt32();
         header.FatSectorCount = ReadUInt32();
         header.FirstDirectorySectorId = ReadUInt32();
+        ThrowHelper.ThrowIfStreamIdIsInvalidInPractice(header.FirstDirectorySectorId);
         header.TransactionSignatureNumber = ReadUInt32();
         uint miniStreamCutoffSize = ReadUInt32();
         if (miniStreamCutoffSize != Header.MiniStreamCutoffSize)
             throw new FileFormatException($"Mini stream cutoff size must be {Header.MiniStreamCutoffSize} bytes.");
         header.FirstMiniFatSectorId = ReadUInt32();
+        ThrowHelper.ThrowIfStreamIdIsInvalidInPractice(header.FirstMiniFatSectorId);
         header.MiniFatSectorCount = ReadUInt32();
         header.FirstDifatSectorId = ReadUInt32();
+        ThrowHelper.ThrowIfStreamIdIsInvalidInPractice(header.FirstDifatSectorId);
         header.DifatSectorCount = ReadUInt32();
 
         for (int i = 0; i < Header.DifatArrayLength; i++)

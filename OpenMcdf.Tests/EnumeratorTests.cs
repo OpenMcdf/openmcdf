@@ -1150,6 +1150,54 @@ public sealed class EnumeratorTests
     }
 
     [TestMethod]
+    [DataRow(SectorType.Free)]
+    [DataRow(SectorType.Fat)]
+    [DataRow(SectorType.Difat)]
+    [DataRow(999999u)]
+    public void DifatSectorEnumerator_InvalidFirstDifatSectorIdThrowsFileFormatException(uint invalidFirstSectorId)
+    {
+        using RootStorage root = CreateRoot(512);
+        root.Context.Header.FirstDifatSectorId = invalidFirstSectorId;
+        root.Context.Header.DifatSectorCount = 1;
+
+        using DifatSectorEnumerator enumerator = new(root.ContextSite);
+        Assert.ThrowsExactly<FileFormatException>(() => enumerator.MoveNext());
+    }
+
+    [TestMethod]
+    [DataRow(SectorType.Free)]
+    [DataRow(SectorType.Fat)]
+    [DataRow(SectorType.Difat)]
+    [DataRow(999999u)]
+    public void DifatSectorEnumerator_InvalidNextDifatSectorIdThrowsFileFormatException(uint invalidNextSectorId)
+    {
+        using RootStorage root = CreateRoot(16_000_000);
+        uint firstDifatId = root.Context.Header.FirstDifatSectorId;
+        Sector firstDifat = new(firstDifatId, root.Context.SectorSize);
+
+        root.Context.Writer.Position = firstDifat.EndPosition - sizeof(uint);
+        root.Context.Writer.Write(invalidNextSectorId);
+
+        using DifatSectorEnumerator enumerator = new(root.ContextSite);
+        Assert.IsTrue(enumerator.MoveNext());
+        Assert.ThrowsExactly<FileFormatException>(() => enumerator.MoveNext());
+    }
+
+    [TestMethod]
+    [DataRow(SectorType.Fat)]
+    [DataRow(SectorType.Difat)]
+    public void ChainEnumerators_ReservedStartSectorIdThrowsFileFormatException(uint reservedId)
+    {
+        using RootStorage root = CreateRoot(512);
+
+        using FatChainEnumerator fatChain = new(root.ContextSite, reservedId);
+        Assert.ThrowsExactly<FileFormatException>(() => fatChain.MoveNext());
+
+        using MiniFatChainEnumerator miniFatChain = new(root.ContextSite, reservedId);
+        Assert.ThrowsExactly<FileFormatException>(() => miniFatChain.MoveNext());
+    }
+
+    [TestMethod]
     [DataRow(1748)] // ~0.9 MB V3 file (6,991 entries)
     [DataRow(15000)] // ~7.7 MB V3 file (59,999 entries, exercises DIFAT-backed FAT sectors)
     public void CraftedDirectoryLayout_LinearReads(int directorySectors)

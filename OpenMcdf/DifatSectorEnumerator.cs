@@ -113,11 +113,21 @@ internal sealed class DifatSectorEnumerator : ContextBase, IEnumerator<Sector>
         if (Context.SectorCount == 0)
             throw new FileFormatException("DIFAT chain index is greater than the maximum for the stream length.");
 
+        ThrowIfDifatSectorIdIsInvalid(firstSectorId);
+
         hasFrontier = true;
         frontierIndex = 0;
         frontierCurrent = new(firstSectorId, Context.SectorSize);
         checkpoints.Add(0, firstSectorId);
         return true;
+    }
+
+    private void ThrowIfDifatSectorIdIsInvalid(uint id)
+    {
+        if (id > SectorType.Maximum)
+            throw new FileFormatException($"Invalid DIFAT sector ID: {id:X8}.");
+        if (id >= Context.SectorCount)
+            throw new FileFormatException($"DIFAT sector ID {id:X8} is beyond the end of the stream.");
     }
 
     private uint ReadNextDifatSectorId(Sector sector)
@@ -135,7 +145,7 @@ internal sealed class DifatSectorEnumerator : ContextBase, IEnumerator<Sector>
         }
 
         if (nextSectorId != SectorType.EndOfChain)
-            ThrowHelper.ThrowIfSectorIdIsInvalid(nextSectorId);
+            ThrowIfDifatSectorIdIsInvalid(nextSectorId);
 
         return nextSectorId;
     }
