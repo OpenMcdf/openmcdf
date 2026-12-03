@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+﻿using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 
 namespace OpenMcdf;
 
@@ -13,14 +14,20 @@ internal enum SiblingType
 /// </summary>
 internal sealed class DirectoryEntries : ContextBase, IDisposable
 {
+    internal const int MaxCachedFreeIds = 4096;
+
     private readonly FatChainEnumerator fatChainEnumerator;
-    private readonly DirectoryEntryEnumerator directoryEntryEnumerator;
+    private uint nextUnscannedId;
+    private uint freshStartId;
+    private uint freshEndId;
+    private Stack<uint>? freeIdStack;
+    private HashSet<uint>? freeIdSet;
+    private byte[]? scanSectorBuffer;
 
     public DirectoryEntries(RootContextSite rootContextSite, bool create)
         : base(rootContextSite)
     {
         fatChainEnumerator = new FatChainEnumerator(ContextSite, Context.Header.FirstDirectorySectorId);
-        directoryEntryEnumerator = new DirectoryEntryEnumerator(this);
 
         if (create)
         {
@@ -42,7 +49,6 @@ internal sealed class DirectoryEntries : ContextBase, IDisposable
 
     public void Dispose()
     {
-        directoryEntryEnumerator.Dispose();
         fatChainEnumerator.Dispose();
     }
 
@@ -115,9 +121,14 @@ internal sealed class DirectoryEntries : ContextBase, IDisposable
 
     public DirectoryEntry CreateOrRecycleDirectoryEntry()
     {
-        DirectoryEntry? entry = TryRecycleDirectoryEntry();
-        if (entry is not null)
-            return entry;
+        if (TryPeekFreeId(out uint streamId) || ScanForUnallocatedEntry(out streamId))
+            return new DirectoryEntry { Id = streamId };
+
+        if (nextUnscannedId > StreamId.Maximum)
+            throw new InvalidOperationException("Failed to add or recycle directory entry.");
+
+        uint baseId = nextUnscannedId;
+        int entriesPerSector = Context.DirectoryEntriesPerSector;
 
         CfbBinaryWriter writer = Context.Writer;
         uint id = fatChainEnumerator.Extend();
@@ -129,26 +140,207 @@ internal sealed class DirectoryEntries : ContextBase, IDisposable
 
         Sector sector = new(id, Context.SectorSize);
         writer.Position = sector.Position;
-        for (int i = 0; i < Context.DirectoryEntriesPerSector; i++)
-            writer.Write(DirectoryEntry.Unallocated);
+        writer.Write(SectorDataCache.GetUnallocatedDirectorySectorData(Context.SectorSize));
 
-        entry = TryRecycleDirectoryEntry()
-            ?? throw new InvalidOperationException("Failed to add or recycle directory entry.");
-        return entry;
+        Debug.Assert(baseId == (ulong)(fatChainEnumerator.GetLength() - 1) * (uint)entriesPerSector);
+
+        ulong endId = (ulong)baseId + (uint)entriesPerSector;
+        freshStartId = baseId;
+        freshEndId = endId > StreamId.Maximum ? StreamId.Maximum + 1 : (uint)endId;
+        nextUnscannedId = freshEndId;
+
+        return new DirectoryEntry { Id = baseId };
     }
 
-    private DirectoryEntry? TryRecycleDirectoryEntry()
+    private bool TryPeekFreeId(out uint streamId)
     {
-        directoryEntryEnumerator.Reset();
-
-        while (directoryEntryEnumerator.MoveNext())
+        if (freeIdStack is not null && freeIdSet is not null)
         {
-            DirectoryEntry current = directoryEntryEnumerator.Current;
-            if (current.Type is StorageType.Unallocated)
-                return current;
+            while (freeIdStack.Count > 0)
+            {
+                uint candidate = freeIdStack.Peek();
+                if (freeIdSet.Contains(candidate))
+                {
+                    streamId = candidate;
+                    return true;
+                }
+
+                freeIdStack.Pop();
+            }
         }
 
-        return null;
+        if (freshStartId < freshEndId)
+        {
+            streamId = freshStartId;
+            return true;
+        }
+
+        streamId = StreamId.NoStream;
+        return false;
+    }
+
+    private bool ScanForUnallocatedEntry(out uint streamId)
+    {
+        int entriesPerSector = Context.DirectoryEntriesPerSector;
+        Stream stream = Context.Stream;
+
+        while (nextUnscannedId <= StreamId.Maximum)
+        {
+            uint chainIndex = GetChainIndexAndEntryIndex(nextUnscannedId, out long startEntryIndex);
+            if (!fatChainEnumerator.MoveTo(chainIndex))
+            {
+                streamId = StreamId.NoStream;
+                return false;
+            }
+
+            byte[] buffer = scanSectorBuffer ??= new byte[Context.SectorSize];
+            stream.Position = fatChainEnumerator.CurrentSector.Position;
+            try
+            {
+                stream.ReadExactly(buffer, 0, buffer.Length);
+            }
+            catch (EndOfStreamException exception)
+            {
+                throw new FileFormatException("Directory entry is truncated.", exception);
+            }
+
+            ulong sectorBaseId = (ulong)chainIndex * (uint)entriesPerSector;
+            int validEndIndex = entriesPerSector;
+            int lastAllocated = (int)startEntryIndex - 1;
+            int unallocatedCount = 0;
+
+            for (int i = (int)startEntryIndex; i < entriesPerSector; i++)
+            {
+                ulong candidateId = sectorBaseId + (uint)i;
+                if (candidateId > StreamId.Maximum)
+                {
+                    validEndIndex = i;
+                    break;
+                }
+
+                StorageType type = (StorageType)buffer[(i * DirectoryEntry.Length) + DirectoryEntry.TypeFieldOffset];
+                if (type is StorageType.Unallocated)
+                {
+                    unallocatedCount++;
+                }
+                else if (type is StorageType.Storage or StorageType.Stream or StorageType.Root)
+                {
+                    lastAllocated = i;
+                }
+                else
+                {
+                    throw new FileFormatException($"Invalid storage type: {type}.");
+                }
+            }
+
+            ulong nextSectorBaseId = sectorBaseId + (uint)entriesPerSector;
+            nextUnscannedId = nextSectorBaseId > StreamId.Maximum ? StreamId.Maximum + 1 : (uint)nextSectorBaseId;
+
+            if (unallocatedCount > 0)
+            {
+                int tailStart = lastAllocated + 1;
+                if (unallocatedCount == validEndIndex - tailStart)
+                {
+                    freshStartId = (uint)(sectorBaseId + (uint)tailStart);
+                    freshEndId = (uint)(sectorBaseId + (uint)validEndIndex);
+                }
+                else
+                {
+                    for (int i = validEndIndex - 1; i >= startEntryIndex; i--)
+                    {
+                        StorageType type = (StorageType)buffer[(i * DirectoryEntry.Length) + DirectoryEntry.TypeFieldOffset];
+                        if (type is StorageType.Unallocated)
+                            AddFreeId((uint)(sectorBaseId + (uint)i));
+                    }
+                }
+
+                return TryPeekFreeId(out streamId);
+            }
+        }
+
+        streamId = StreamId.NoStream;
+        return false;
+    }
+
+    private void UpdateFreeTracking(uint id, StorageType type)
+    {
+        if (type is StorageType.Unallocated)
+            MarkUnallocated(id);
+        else
+            MarkAllocated(id);
+    }
+
+    private void MarkAllocated(uint id)
+    {
+        if (id >= freshStartId && id < freshEndId)
+        {
+            if (id == freshStartId)
+            {
+                freshStartId++;
+            }
+            else
+            {
+                uint start = freshStartId;
+                uint end = freshEndId;
+                freshStartId = 0;
+                freshEndId = 0;
+                for (uint i = end; i > start; i--)
+                {
+                    uint candidate = i - 1;
+                    if (candidate != id)
+                        AddFreeId(candidate);
+                }
+            }
+
+            return;
+        }
+
+        if (freeIdSet is not null && freeIdSet.Remove(id))
+        {
+            if (freeIdStack is { Count: > 0 } && freeIdStack.Peek() == id)
+                freeIdStack.Pop();
+        }
+    }
+
+    private void MarkUnallocated(uint id)
+    {
+        if (id >= nextUnscannedId)
+            return;
+
+        if (id >= freshStartId && id < freshEndId)
+            return;
+
+        AddFreeId(id);
+    }
+
+    private void AddFreeId(uint id)
+    {
+        freeIdSet ??= new HashSet<uint>();
+        if (freeIdSet.Contains(id))
+            return;
+
+        freeIdStack ??= new Stack<uint>();
+        if (freeIdStack.Count < MaxCachedFreeIds)
+        {
+            freeIdSet.Add(id);
+            freeIdStack.Push(id);
+            return;
+        }
+
+        // Cache is full: pull back the scan frontier so this slot will be rediscovered on scan
+        if (id < nextUnscannedId)
+        {
+            nextUnscannedId = id;
+            if (freshStartId >= nextUnscannedId)
+            {
+                freshStartId = 0;
+                freshEndId = 0;
+            }
+            else if (freshEndId > nextUnscannedId)
+            {
+                freshEndId = nextUnscannedId;
+            }
+        }
     }
 
     public void Write(DirectoryEntry entry)
@@ -160,6 +352,7 @@ internal sealed class DirectoryEntries : ContextBase, IDisposable
         CfbBinaryWriter writer = Context.Writer;
         writer.Position = fatChainEnumerator.CurrentSector.Position + (entryIndex * DirectoryEntry.Length);
         writer.Write(entry);
+        UpdateFreeTracking(entry.Id, entry.Type);
     }
 
     /// <summary>

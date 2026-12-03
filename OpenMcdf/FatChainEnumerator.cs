@@ -26,11 +26,22 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
     private uint power = 1;
     private uint slow = uint.MaxValue;
 
+    private Fat? observedFat;
+    private long observedShrinkVersion;
+    private long observedExtendVersion;
+    private long observedHeadFreeVersion;
+    private bool isHeadInvalidated;
+
     public FatChainEnumerator(RootContextSite rootContextSite, uint startSectorId)
         : base(rootContextSite)
     {
         startId = startSectorId;
         fatEnumerator = new(rootContextSite);
+        observedFat = Fat;
+        observedShrinkVersion = observedFat.ShrinkVersion;
+        observedExtendVersion = observedFat.ExtendVersion;
+        if (!SectorType.IsFreeOrEndOfChain(startId))
+            observedHeadFreeVersion = ContextSite.GetFatSectorFreeVersion(startId);
     }
 
     // Resolve the FAT through the site so the chain follows the context when the root storage switches streams
@@ -58,11 +69,75 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
     /// <inheritdoc/>
     object IEnumerator.Current => Current;
 
-    public bool IsAt(uint index) => started && index == this.index;
+    public bool IsAt(uint index) => started && index == this.index && !IsShrinkStale();
+
+    public bool IsHeadInvalidated
+    {
+        get
+        {
+            if (isHeadInvalidated)
+                return true;
+
+            if (SectorType.IsFreeOrEndOfChain(startId))
+                return false;
+
+            SyncWithFat();
+            return isHeadInvalidated;
+        }
+    }
+
+    private bool IsShrinkStale()
+    {
+        Fat fat = Fat;
+        return !ReferenceEquals(observedFat, fat) || observedShrinkVersion != fat.ShrinkVersion;
+    }
+
+    private bool SyncWithFat()
+    {
+        Fat fat = Fat;
+        if (!ReferenceEquals(observedFat, fat) || observedShrinkVersion != fat.ShrinkVersion)
+        {
+            InvalidateCache();
+            if (!SectorType.IsFreeOrEndOfChain(startId)
+                && ContextSite.GetFatSectorFreeVersion(startId) != observedHeadFreeVersion)
+            {
+                startId = StreamId.NoStream;
+                observedHeadFreeVersion = 0;
+                isHeadInvalidated = true;
+            }
+
+            observedFat = fat;
+            observedShrinkVersion = fat.ShrinkVersion;
+            observedExtendVersion = fat.ExtendVersion;
+            return true;
+        }
+
+        if (observedExtendVersion != fat.ExtendVersion)
+        {
+            endReached = false;
+            length = -1;
+            observedExtendVersion = fat.ExtendVersion;
+        }
+
+        return false;
+    }
 
     /// <inheritdoc/>
     public bool MoveNext()
     {
+        bool wasStarted = started;
+        uint previousIndex = index;
+        if (SyncWithFat() && wasStarted)
+        {
+            if (previousIndex == uint.MaxValue)
+            {
+                started = true;
+                return false;
+            }
+
+            return MoveTo(previousIndex + 1);
+        }
+
         if (!started)
         {
             if (!TryInitializeFrontier())
@@ -182,6 +257,7 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
             frontierCurrent = sectorId;
             checkpoints.Add(0, sectorId);
             length = 1;
+            observedExtendVersion = Fat.ExtendVersion;
             return;
         }
 
@@ -198,6 +274,7 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
         checkpoints.Add(frontierIndex, sectorId);
         endReached = true;
         length = (long)frontierIndex + 1;
+        observedExtendVersion = Fat.ExtendVersion;
     }
 
     private void EnsureEndReached()
@@ -224,6 +301,8 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
     /// <returns>true if the enumerator was successfully advanced to the given index.</returns>
     public bool MoveTo(uint index)
     {
+        SyncWithFat();
+
         if (started && this.index == index)
             return true;
 
@@ -286,6 +365,8 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
 
     public long GetLength()
     {
+        SyncWithFat();
+
         if (length == -1)
             EnsureEndReached();
 
@@ -311,6 +392,7 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
         if (SectorType.IsFreeOrEndOfChain(startId))
         {
             startId = Fat.Add(fatEnumerator, 0);
+            observedHeadFreeVersion = ContextSite.GetFatSectorFreeVersion(startId);
             RecordAppendedSector(startId);
             chainLength = 1;
         }
@@ -335,9 +417,12 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
 
     public uint ExtendFrom(uint hintId)
     {
+        SyncWithFat();
+
         if (SectorType.IsFreeOrEndOfChain(startId))
         {
             startId = Fat.Add(fatEnumerator, hintId);
+            observedHeadFreeVersion = ContextSite.GetFatSectorFreeVersion(startId);
             RecordAppendedSector(startId);
             return startId;
         }
@@ -357,34 +442,46 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
         if (chainLength <= requiredChainLength)
             throw new ArgumentException("The chain is already shorter than required.", nameof(requiredChainLength));
 
-        Reset();
-
         try
         {
-            uint lastId = current;
-            while (MoveNext())
-            {
-                if (!SectorType.IsFreeOrEndOfChain(lastId))
-                {
-                    if (index == requiredChainLength)
-                        Fat[lastId] = SectorType.EndOfChain;
-                    else if (index > requiredChainLength)
-                        Fat[lastId] = SectorType.Free;
-                }
-
-                lastId = current;
-            }
-
-            Fat[lastId] = SectorType.Free;
-
             if (requiredChainLength == 0)
             {
+                uint sectorId = startId;
+                while (!SectorType.IsFreeOrEndOfChain(sectorId))
+                {
+                    uint nextId = Fat[sectorId];
+                    Fat[sectorId] = SectorType.Free;
+                    sectorId = nextId;
+                }
+
                 startId = StreamId.NoStream;
+            }
+            else
+            {
+                bool ok = MoveTo(requiredChainLength - 1);
+                Debug.Assert(ok);
+
+                uint newTailId = current;
+                uint sectorId = Fat[newTailId];
+                Fat[newTailId] = SectorType.EndOfChain;
+
+                while (!SectorType.IsFreeOrEndOfChain(sectorId))
+                {
+                    uint nextId = Fat[sectorId];
+                    Fat[sectorId] = SectorType.Free;
+                    sectorId = nextId;
+                }
             }
         }
         finally
         {
             InvalidateCache();
+            Fat fat = Fat;
+            observedFat = fat;
+            observedShrinkVersion = fat.ShrinkVersion;
+            observedExtendVersion = fat.ExtendVersion;
+            if (SectorType.IsFreeOrEndOfChain(startId))
+                observedHeadFreeVersion = 0;
         }
 
 #if DEBUG
@@ -428,9 +525,11 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
 
     public void Reset(uint startSectorId)
     {
+        isHeadInvalidated = false;
         if (startId != startSectorId)
         {
             startId = startSectorId;
+            observedHeadFreeVersion = !SectorType.IsFreeOrEndOfChain(startId) ? ContextSite.GetFatSectorFreeVersion(startId) : 0;
             InvalidateCache();
         }
         else

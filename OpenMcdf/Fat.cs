@@ -14,8 +14,13 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
     private readonly byte[] cachedSectorBuffer;
     Sector cachedSector = Sector.EndOfChain;
     private bool isDirty;
+    private uint firstPossibleFreeSector;
 
     public Func<FatEntry, bool> IsUsed { get; }
+
+    public long ShrinkVersion { get; private set; }
+
+    public long ExtendVersion { get; private set; }
 
     public Fat(RootContextSite rootContextSite)
         : base(rootContextSite)
@@ -127,8 +132,28 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
             return false;
 
         Span<byte> slice = cachedSectorBuffer.AsSpan((int)elementIndex * sizeof(uint));
+        uint previousValue = BinaryPrimitives.ReadUInt32LittleEndian(slice);
         BinaryPrimitives.WriteUInt32LittleEndian(slice, value);
         isDirty = true;
+
+        if (value == SectorType.Free && key < firstPossibleFreeSector)
+            firstPossibleFreeSector = key;
+
+        if (previousValue != value && previousValue != SectorType.Free)
+        {
+            if (previousValue == SectorType.EndOfChain && value <= SectorType.Maximum)
+            {
+                ExtendVersion++;
+            }
+            else
+            {
+                ShrinkVersion++;
+                ExtendVersion++;
+                if (value == SectorType.Free)
+                    ContextSite.RecordFatSectorFree(key);
+            }
+        }
+
         return true;
     }
 
@@ -156,7 +181,11 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
     {
         ThrowHelper.ThrowIfSectorIdIsInvalid(startIndex);
 
-        bool movedToFreeEntry = fatEnumerator.MoveTo(startIndex)
+        uint effectiveStart = firstPossibleFreeSector > 0 && startIndex < firstPossibleFreeSector
+            ? firstPossibleFreeSector - 1
+            : startIndex;
+
+        bool movedToFreeEntry = fatEnumerator.MoveTo(effectiveStart)
             && MoveToNextAllocatableFreeEntry(fatEnumerator);
         if (!movedToFreeEntry)
         {
@@ -174,6 +203,10 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
         Sector sector = new(entry.Index, Context.SectorSize);
         Context.ExtendStreamLength(sector.EndPosition);
         this[entry.Index] = SectorType.EndOfChain;
+
+        if (startIndex == 0 || startIndex < firstPossibleFreeSector)
+            firstPossibleFreeSector = entry.Index < SectorType.Maximum ? entry.Index + 1 : SectorType.Maximum;
+
         return entry.Index;
     }
 
