@@ -829,6 +829,152 @@ public sealed class StreamTests
         }
     }
 
+    [TestMethod]
+    [DataRow(Version.V3, 100)]
+    [DataRow(Version.V3, 8192)]
+    [DataRow(Version.V4, 100)]
+    [DataRow(Version.V4, 8192)]
+    public void SetLengthIsImmediatelyReadableAsZeros(Version version, int length)
+    {
+        using var rootStorage = RootStorage.CreateInMemory(version);
+        using CfbStream stream = rootStorage.CreateStream("Test");
+        stream.SetLength(length);
+
+        byte[] buffer = new byte[length];
+        buffer.AsSpan().Fill(0xFF);
+        int read = stream.Read(buffer, 0, buffer.Length);
+
+        Assert.AreEqual(length, read);
+        CollectionAssert.AreEqual(new byte[length], buffer);
+    }
+
+    [TestMethod]
+    [DataRow(Version.V3, 200, 10)]
+    [DataRow(Version.V3, 8192, 100)]
+    [DataRow(Version.V4, 200, 10)]
+    [DataRow(Version.V4, 8192, 100)]
+    public void ShrinkAndRegrowZeroFillsReclaimedBytes(Version version, int fullLength, int shrunkLength)
+    {
+        byte[] data = new byte[fullLength];
+        data.AsSpan().Fill(0xAA);
+
+        using var rootStorage = RootStorage.CreateInMemory(version);
+        using CfbStream stream = rootStorage.CreateStream("Test");
+        stream.Write(data, 0, data.Length);
+
+        stream.SetLength(shrunkLength);
+        stream.SetLength(fullLength);
+
+        stream.Position = 0;
+        byte[] actual = new byte[fullLength];
+        stream.ReadExactly(actual, 0, actual.Length);
+
+        byte[] expected = new byte[fullLength];
+        Array.Copy(data, expected, shrunkLength);
+        CollectionAssert.AreEqual(expected, actual);
+    }
+
+    [TestMethod]
+    [DataRow(Version.V3, 200)]
+    [DataRow(Version.V3, 8192)]
+    [DataRow(Version.V4, 200)]
+    [DataRow(Version.V4, 8192)]
+    public void SetLengthZeroFillsRecycledSectors(Version version, int length)
+    {
+        byte[] secret = new byte[length];
+        secret.AsSpan().Fill(0x5A);
+
+        using var rootStorage = RootStorage.CreateInMemory(version);
+        using (CfbStream deleted = rootStorage.CreateStream("Deleted"))
+            deleted.Write(secret, 0, secret.Length);
+        rootStorage.Delete("Deleted");
+
+        using CfbStream fresh = rootStorage.CreateStream("Fresh");
+        fresh.SetLength(length);
+
+        byte[] actual = new byte[length];
+        fresh.ReadExactly(actual, 0, actual.Length);
+        CollectionAssert.AreEqual(new byte[length], actual);
+    }
+
+    [TestMethod]
+    [DataRow(Version.V3, 100, 250)]
+    [DataRow(Version.V3, 100, 5000)]
+    [DataRow(Version.V4, 100, 5000)]
+    public void WriteBeyondEndZeroFillsGap(Version version, int initialLength, int writeOffset)
+    {
+        byte[] initial = new byte[initialLength];
+        initial.AsSpan().Fill(0x11);
+        byte[] tail = new byte[32];
+        tail.AsSpan().Fill(0x22);
+
+        using var rootStorage = RootStorage.CreateInMemory(version);
+
+        // Pre-dirty sectors to ensure the gap is genuinely zeroed even when sectors are recycled
+        using (CfbStream dirty = rootStorage.CreateStream("Dirty"))
+        {
+            byte[] noise = new byte[writeOffset + tail.Length];
+            noise.AsSpan().Fill(0xFF);
+            dirty.Write(noise, 0, noise.Length);
+        }
+
+        rootStorage.Delete("Dirty");
+
+        using CfbStream stream = rootStorage.CreateStream("Test");
+        stream.Write(initial, 0, initial.Length);
+        stream.Position = writeOffset;
+        stream.Write(tail, 0, tail.Length);
+
+        byte[] actual = new byte[writeOffset + tail.Length];
+        stream.Position = 0;
+        stream.ReadExactly(actual, 0, actual.Length);
+
+        byte[] expected = new byte[writeOffset + tail.Length];
+        Array.Copy(initial, 0, expected, 0, initial.Length);
+        Array.Copy(tail, 0, expected, writeOffset, tail.Length);
+        CollectionAssert.AreEqual(expected, actual);
+    }
+
+    [TestMethod]
+    public void FailedExtendRollsBackPartiallyAllocatedSectors()
+    {
+        using FailingWriteStream baseStream = new();
+        using var rootStorage = RootStorage.Create(baseStream, Version.V3);
+        using CfbStream stream = rootStorage.CreateStream("Test");
+
+        long freeBefore = rootStorage.Context.Fat.GetFreeSectorCount();
+
+        // Extending to 160 sectors forces a new FAT sector write, which FailingWriteStream rejects mid-Extend
+        baseStream.FailOnNextWrite = true;
+        Assert.ThrowsExactly<IOException>(() => stream.SetLength(160 * 512));
+        baseStream.FailOnNextWrite = false;
+
+        Assert.AreEqual(0, stream.Length);
+        Assert.AreEqual(freeBefore, rootStorage.Context.Fat.GetFreeSectorCount());
+        Assert.IsTrue(rootStorage.Validate());
+    }
+
+    sealed class FailingWriteStream : MemoryStream
+    {
+        public bool FailOnNextWrite { get; set; }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (FailOnNextWrite)
+                throw new IOException("Simulated write failure.");
+            base.Write(buffer, offset, count);
+        }
+
+#if !NETFRAMEWORK
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (FailOnNextWrite)
+                throw new IOException("Simulated write failure.");
+            base.Write(buffer);
+        }
+#endif
+    }
+
     // Reads fewer bytes than requested, which the Stream contract allows
     sealed class ShortReadMemoryStream : MemoryStream
     {

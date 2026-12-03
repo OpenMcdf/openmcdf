@@ -292,31 +292,41 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
 
     public uint Extend(uint requiredChainLength)
     {
-        uint chainLength = (uint)GetLength();
-        if (chainLength >= requiredChainLength)
+        uint originalChainLength = (uint)GetLength();
+        if (originalChainLength >= requiredChainLength)
             throw new ArgumentException("The chain is already longer than required.", nameof(requiredChainLength));
 
-        // Empty chains start with either NoStream or EndOfChain, which the reference implementation writes
-        if (SectorType.IsFreeOrEndOfChain(startId))
+        uint chainLength = originalChainLength;
+        try
         {
-            startId = Context.MiniFat.Add(miniFatEnumerator, 0);
-            RecordAppendedSector(startId);
-            chainLength = 1;
+            // Empty chains start with either NoStream or EndOfChain, which the reference implementation writes
+            if (SectorType.IsFreeOrEndOfChain(startId))
+            {
+                startId = Context.MiniFat.Add(miniFatEnumerator, 0);
+                RecordAppendedSector(startId);
+                chainLength = 1;
+            }
+
+            bool ok = MoveTo(chainLength - 1);
+            Debug.Assert(ok);
+
+            uint lastId = current;
+            ok = miniFatEnumerator.MoveTo(lastId);
+            Debug.Assert(ok);
+            while (chainLength < requiredChainLength)
+            {
+                uint id = Context.MiniFat.Add(miniFatEnumerator, lastId);
+                Context.MiniFat[lastId] = id;
+                RecordAppendedSector(id);
+                lastId = id;
+                chainLength++;
+            }
         }
-
-        bool ok = MoveTo(chainLength - 1);
-        Debug.Assert(ok);
-
-        uint lastId = current;
-        ok = miniFatEnumerator.MoveTo(lastId);
-        Debug.Assert(ok);
-        while (chainLength < requiredChainLength)
+        catch
         {
-            uint id = Context.MiniFat.Add(miniFatEnumerator, lastId);
-            Context.MiniFat[lastId] = id;
-            RecordAppendedSector(id);
-            lastId = id;
-            chainLength++;
+            if (chainLength > originalChainLength)
+                Shrink(originalChainLength);
+            throw;
         }
 
 #if DEBUG

@@ -139,7 +139,7 @@ public sealed class CfbStream : Stream
         if (newPosition > MaxStreamLength)
             throw new IOException("Stream was too long.");
         if (newPosition > stream.Length)
-            SetLengthCore(newPosition);
+            SetLengthCore(newPosition, Position);
     }
 
     /// <inheritdoc/>
@@ -154,20 +154,28 @@ public sealed class CfbStream : Stream
         this.ThrowIfInvalidated(IsInvalidated);
         this.ThrowIfNotWritable();
 
-        SetLengthCore(value);
+        SetLengthCore(value, value);
     }
 
-    void SetLengthCore(long value)
+    void SetLengthCore(long value, long zeroFillEnd)
     {
         if (value >= Header.MiniStreamCutoffSize && stream is MiniFatStream miniStream)
         {
-            stream = miniStream.SwitchToFatStream(value);
+            stream = miniStream.SwitchToFatStream(value, zeroFillEnd);
             miniStream.Dispose();
         }
         else if (value < Header.MiniStreamCutoffSize && stream is FatStream fatStream)
         {
             stream = fatStream.SwitchToMiniFatStream(value);
             fatStream.Dispose();
+        }
+        else if (stream is FatStream currentFatStream)
+        {
+            currentFatStream.SetLength(value, zeroFillEnd);
+        }
+        else if (stream is MiniFatStream currentMiniStream)
+        {
+            currentMiniStream.SetLength(value, zeroFillEnd);
         }
         else
         {

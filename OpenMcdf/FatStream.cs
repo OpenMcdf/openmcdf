@@ -111,7 +111,7 @@ internal sealed class FatStream : Stream
 
         try
         {
-            miniFatStream.SetLength(length);
+            miniFatStream.SetLength(length, 0);
 
             this.length = length;
             Position = 0;
@@ -201,10 +201,13 @@ internal sealed class FatStream : Stream
     }
 
     /// <inheritdoc/>
-    public override void SetLength(long value)
+    public override void SetLength(long value) => SetLength(value, value);
+
+    internal void SetLength(long value, long zeroFillEnd)
     {
         this.ThrowIfDisposed(isDisposed);
 
+        long originalLength = length;
         uint requiredChainLength = (uint)((value + Context.SectorSize - 1) / Context.SectorSize);
         if (value > ChainCapacity)
             startSectorId = chain.Extend(requiredChainLength);
@@ -213,6 +216,39 @@ internal sealed class FatStream : Stream
 
         length = value;
         isDirectoryEntryDirty = true;
+
+        long zeroEnd = Math.Min(value, zeroFillEnd);
+        if (zeroEnd > originalLength)
+            ZeroFill(originalLength, zeroEnd);
+    }
+
+    internal void ZeroFill(long startOffset, long endOffset)
+    {
+        if (endOffset <= startOffset)
+            return;
+
+        uint chainIndex = GetFatChainIndexAndSectorOffset(startOffset, out long sectorOffset);
+        if (!chain.MoveTo(chainIndex))
+            throw new FileFormatException($"The FAT chain was shorter than the stream length.");
+
+        byte[] zeroData = SectorDataCache.GetZeroSectorData(Context.SectorSize);
+        CfbBinaryWriter writer = Context.Writer;
+        long remaining = endOffset - startOffset;
+        while (true)
+        {
+            Sector sector = chain.CurrentSector;
+            int writeLength = (int)Math.Min(remaining, sector.Length - sectorOffset);
+            writer.Position = sector.Position + sectorOffset;
+            writer.Write(zeroData, 0, writeLength);
+            Context.ExtendStreamLength(sector.EndPosition);
+            remaining -= writeLength;
+            if (remaining <= 0)
+                return;
+
+            sectorOffset = 0;
+            if (!chain.MoveNext())
+                throw new FileFormatException($"The FAT chain was shorter than the stream length.");
+        }
     }
 
     /// <inheritdoc/>

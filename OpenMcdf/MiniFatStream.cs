@@ -92,18 +92,26 @@ internal sealed class MiniFatStream : Stream
         }
     }
 
-    internal FatStream SwitchToFatStream(long length)
+    internal FatStream SwitchToFatStream(long length) => SwitchToFatStream(length, length);
+
+    internal FatStream SwitchToFatStream(long length, long zeroFillEnd)
     {
+        long originalLength = this.length;
         long originalPosition = Position;
 
         FatStream fatStream = new(rootContextSite, directoryEntryId, StreamId.NoStream, 0);
 
         try
         {
-            fatStream.SetLength(length);
+            fatStream.SetLength(length, 0);
 
             Position = 0;
             CopyTo(fatStream);
+
+            long zeroEnd = Math.Min(length, zeroFillEnd);
+            if (zeroEnd > originalLength)
+                fatStream.ZeroFill(originalLength, zeroEnd);
+
             fatStream.Position = originalPosition;
 
             SetLength(0);
@@ -185,13 +193,16 @@ internal sealed class MiniFatStream : Stream
         return newPosition;
     }
 
-    public override void SetLength(long value)
+    public override void SetLength(long value) => SetLength(value, value);
+
+    internal void SetLength(long value, long zeroFillEnd)
     {
         if (value >= Header.MiniStreamCutoffSize)
             throw new ArgumentOutOfRangeException(nameof(value));
 
         this.ThrowIfDisposed(isDisposed);
 
+        long originalLength = length;
         uint requiredChainLength = (uint)((value + Context.MiniSectorSize - 1) / Context.MiniSectorSize);
         if (value > ChainCapacity)
             startSectorId = miniChain.Extend(requiredChainLength);
@@ -200,6 +211,38 @@ internal sealed class MiniFatStream : Stream
 
         length = value;
         isDirectoryEntryDirty = true;
+
+        long zeroEnd = Math.Min(value, zeroFillEnd);
+        if (zeroEnd > originalLength)
+            ZeroFill(originalLength, zeroEnd);
+    }
+
+    internal void ZeroFill(long startOffset, long endOffset)
+    {
+        if (endOffset <= startOffset)
+            return;
+
+        uint chainIndex = GetMiniFatChainIndexAndSectorOffset(startOffset, out long sectorOffset);
+        if (!miniChain.MoveTo(chainIndex))
+            throw new FileFormatException($"The mini FAT chain was shorter than the stream length.");
+
+        byte[] zeroData = SectorDataCache.GetZeroSectorData(Context.MiniSectorSize);
+        FatStream miniStream = Context.MiniStream;
+        long remaining = endOffset - startOffset;
+        while (true)
+        {
+            MiniSector miniSector = miniChain.CurrentSector;
+            int writeLength = (int)Math.Min(remaining, miniSector.Length - sectorOffset);
+            miniStream.Seek(miniSector.Position + sectorOffset, SeekOrigin.Begin);
+            miniStream.Write(zeroData, 0, writeLength);
+            remaining -= writeLength;
+            if (remaining <= 0)
+                return;
+
+            sectorOffset = 0;
+            if (!miniChain.MoveNext())
+                throw new FileFormatException($"The mini FAT chain was shorter than the stream length.");
+        }
     }
 
     public override void Write(byte[] buffer, int offset, int count)
@@ -210,7 +253,7 @@ internal sealed class MiniFatStream : Stream
             return;
 
         if (position + count > ChainCapacity)
-            SetLength(position + count);
+            SetLength(position + count, position);
 
         uint chainIndex = GetMiniFatChainIndexAndSectorOffset(position, out long sectorOffset);
         if (!miniChain.MoveTo(chainIndex))
@@ -302,7 +345,7 @@ internal sealed class MiniFatStream : Stream
             return;
 
         if (position + buffer.Length > ChainCapacity)
-            SetLength(position + buffer.Length);
+            SetLength(position + buffer.Length, position);
 
         uint chainIndex = GetMiniFatChainIndexAndSectorOffset(position, out long sectorOffset);
         if (!miniChain.MoveTo(chainIndex))

@@ -303,34 +303,44 @@ internal sealed class FatChainEnumerator : ContextBase, IEnumerator<uint>
     /// </summary>
     public uint Extend(uint requiredChainLength)
     {
-        uint chainLength = (uint)GetLength();
-        if (chainLength >= requiredChainLength)
+        uint originalChainLength = (uint)GetLength();
+        if (originalChainLength >= requiredChainLength)
             throw new ArgumentException("The chain is already longer than required.", nameof(requiredChainLength));
 
-        // Empty chains start with either NoStream or EndOfChain, which the reference implementation writes
-        if (SectorType.IsFreeOrEndOfChain(startId))
+        uint chainLength = originalChainLength;
+        try
         {
-            startId = Fat.Add(fatEnumerator, 0);
-            RecordAppendedSector(startId);
-            chainLength = 1;
+            // Empty chains start with either NoStream or EndOfChain, which the reference implementation writes
+            if (SectorType.IsFreeOrEndOfChain(startId))
+            {
+                startId = Fat.Add(fatEnumerator, 0);
+                RecordAppendedSector(startId);
+                chainLength = 1;
+            }
+
+            bool ok = MoveTo(chainLength - 1);
+            Debug.Assert(ok);
+
+            uint lastId = current;
+            ok = fatEnumerator.MoveTo(lastId);
+            Debug.Assert(ok);
+            while (chainLength < requiredChainLength)
+            {
+                uint id = Fat.Add(fatEnumerator, lastId);
+                Fat[lastId] = id;
+                RecordAppendedSector(id);
+                lastId = id;
+                chainLength++;
+            }
+
+            return startId;
         }
-
-        bool ok = MoveTo(chainLength - 1);
-        Debug.Assert(ok);
-
-        uint lastId = current;
-        ok = fatEnumerator.MoveTo(lastId);
-        Debug.Assert(ok);
-        while (chainLength < requiredChainLength)
+        catch
         {
-            uint id = Fat.Add(fatEnumerator, lastId);
-            Fat[lastId] = id;
-            RecordAppendedSector(id);
-            lastId = id;
-            chainLength++;
+            if (chainLength > originalChainLength)
+                Shrink(originalChainLength);
+            throw;
         }
-
-        return startId;
     }
 
     public uint ExtendFrom(uint hintId)
