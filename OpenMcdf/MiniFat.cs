@@ -15,6 +15,10 @@ internal sealed class MiniFat : ContextBase, IEnumerable<FatEntry>, IDisposable
     private readonly byte[] cachedSectorBuffer;
     private bool isDirty;
 
+    public long ShrinkVersion { get; private set; }
+
+    public long ExtendVersion { get; private set; }
+
     public MiniFat(RootContextSite rootContextSite)
         : base(rootContextSite)
     {
@@ -109,8 +113,25 @@ internal sealed class MiniFat : ContextBase, IEnumerable<FatEntry>, IDisposable
             return false;
 
         Span<byte> slice = cachedSectorBuffer.AsSpan((int)elementIndex * sizeof(uint));
+        uint previousValue = BinaryPrimitives.ReadUInt32LittleEndian(slice);
         BinaryPrimitives.WriteUInt32LittleEndian(slice, value);
         isDirty = true;
+
+        if (previousValue != value && previousValue != SectorType.Free)
+        {
+            if (previousValue == SectorType.EndOfChain && value <= SectorType.Maximum)
+            {
+                ExtendVersion++;
+            }
+            else
+            {
+                ShrinkVersion++;
+                ExtendVersion++;
+                if (value == SectorType.Free)
+                    ContextSite.RecordMiniSectorFree(key);
+            }
+        }
+
         return true;
     }
 
