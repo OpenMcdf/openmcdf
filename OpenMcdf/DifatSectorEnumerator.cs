@@ -250,7 +250,7 @@ internal sealed class DifatSectorEnumerator : ContextBase, IEnumerator<Sector>
 
         Header header = Context.Header;
         CfbBinaryWriter writer = Context.Writer;
-        if (header.FirstDifatSectorId == SectorType.EndOfChain)
+        if (SectorType.IsFreeOrEndOfChain(header.FirstDifatSectorId))
         {
             header.FirstDifatSectorId = newDifatSector.Id;
         }

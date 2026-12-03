@@ -71,9 +71,9 @@ internal sealed class FatEnumerator : ContextBase, IEnumerator<FatEntry>
         return false;
     }
 
-    public bool MoveNextFreeEntry()
+    public bool MoveNextFreeEntry(uint maxIndex = SectorType.Maximum)
     {
-        while (MoveNext())
+        while (MoveNext() && index <= maxIndex)
         {
             if (value is SectorType.Free)
                 return true;

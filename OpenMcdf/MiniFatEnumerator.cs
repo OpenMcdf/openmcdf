@@ -63,6 +63,7 @@ internal sealed class MiniFatEnumerator : ContextBase, IEnumerator<FatEntry>
     {
         ThrowHelper.ThrowIfSectorIdIsInvalid(index);
 
+        started = true;
         if (this.index == index)
             return true;
 
@@ -76,9 +77,9 @@ internal sealed class MiniFatEnumerator : ContextBase, IEnumerator<FatEntry>
         return false;
     }
 
-    public bool MoveNextFreeEntry()
+    public bool MoveNextFreeEntry(uint maxIndex = SectorType.Maximum)
     {
-        while (MoveNext())
+        while (MoveNext() && index <= maxIndex)
         {
             if (value == SectorType.Free)
             {

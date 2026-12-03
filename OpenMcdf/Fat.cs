@@ -140,8 +140,23 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
     {
         ThrowHelper.ThrowIfSectorIdIsInvalid(startIndex);
 
-        bool movedToFreeEntry = fatEnumerator.MoveTo(startIndex)
-            && fatEnumerator.MoveNextFreeEntry();
+        bool movedToFreeEntry;
+        if (startIndex == 0)
+        {
+            fatEnumerator.Reset();
+            movedToFreeEntry = fatEnumerator.MoveNextFreeEntry();
+        }
+        else
+        {
+            movedToFreeEntry = fatEnumerator.MoveTo(startIndex)
+                && fatEnumerator.MoveNextFreeEntry();
+            if (!movedToFreeEntry)
+            {
+                fatEnumerator.Reset();
+                movedToFreeEntry = fatEnumerator.MoveNextFreeEntry(startIndex);
+            }
+        }
+
         if (!movedToFreeEntry)
         {
             uint newSectorId = fatSectorEnumerator.Add();

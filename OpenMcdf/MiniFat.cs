@@ -118,7 +118,23 @@ internal sealed class MiniFat : ContextBase, IEnumerable<FatEntry>, IDisposable
     {
         ThrowHelper.ThrowIfSectorIdIsInvalid(startIndex);
 
-        bool movedToFreeEntry = miniFatEnumerator.MoveTo(startIndex) && miniFatEnumerator.MoveNextFreeEntry();
+        bool movedToFreeEntry;
+        if (startIndex == 0)
+        {
+            miniFatEnumerator.Reset();
+            movedToFreeEntry = miniFatEnumerator.MoveNextFreeEntry();
+        }
+        else
+        {
+            movedToFreeEntry = miniFatEnumerator.MoveTo(startIndex)
+                && miniFatEnumerator.MoveNextFreeEntry();
+            if (!movedToFreeEntry)
+            {
+                miniFatEnumerator.Reset();
+                movedToFreeEntry = miniFatEnumerator.MoveNextFreeEntry(startIndex);
+            }
+        }
+
         if (!movedToFreeEntry)
         {
             uint newSectorIndex = fatChainEnumerator.Extend();
@@ -128,14 +144,13 @@ internal sealed class MiniFat : ContextBase, IEnumerable<FatEntry>, IDisposable
             writer.Write(SectorDataCache.GetFatEntryData(sector.Length));
 
             Header header = Context.Header;
-            if (header.FirstMiniFatSectorId == SectorType.EndOfChain)
+            if (SectorType.IsFreeOrEndOfChain(header.FirstMiniFatSectorId))
                 header.FirstMiniFatSectorId = newSectorIndex;
             header.MiniFatSectorCount++;
 
-            miniFatEnumerator.Reset(); // TODO: Jump closer to the new sector
-
-            bool ok = miniFatEnumerator.MoveNextFreeEntry();
-            Debug.Assert(ok, "No free mini FAT entries found.");
+            uint firstNewEntryIndex = ((uint)fatChainEnumerator.GetLength() - 1) * (uint)elementsPerSector;
+            bool ok = miniFatEnumerator.MoveTo(firstNewEntryIndex);
+            Debug.Assert(ok && miniFatEnumerator.Current.Value is SectorType.Free, "No free mini FAT entries found.");
         }
 
         FatEntry entry = miniFatEnumerator.Current;

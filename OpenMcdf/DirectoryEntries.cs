@@ -122,7 +122,7 @@ internal sealed class DirectoryEntries : ContextBase, IDisposable
         CfbBinaryWriter writer = Context.Writer;
         uint id = fatChainEnumerator.Extend();
         Header header = Context.Header;
-        if (header.FirstDirectorySectorId == SectorType.EndOfChain)
+        if (SectorType.IsFreeOrEndOfChain(header.FirstDirectorySectorId))
             header.FirstDirectorySectorId = id;
         if (Context.Version == Version.V4)
             header.DirectorySectorCount++;

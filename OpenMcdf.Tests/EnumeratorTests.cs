@@ -842,6 +842,84 @@ public sealed class EnumeratorTests
     }
 
     [TestMethod]
+    public void FatAdd_WrapsAroundToReuseFreeSectorsBeforeStartIndex()
+    {
+        using var root = RootStorage.CreateInMemory(Version.V3);
+
+        // Fill FAT sector 0 (128 entries): sectors 0 (FAT) and 1 (directory) are used; create stream A and tail stream B
+        // so that B occupies the last entry (127) of FAT sector 0, then delete A to free entries before 127.
+        byte[] filler = TestData.CreateByteArray(118 * 512);
+        using (CfbStream a = root.CreateStream("A"))
+            a.Write(filler, 0, filler.Length);
+
+        byte[] tail = TestData.CreateByteArray(8 * 512);
+        using (CfbStream b = root.CreateStream("B"))
+            b.Write(tail, 0, tail.Length);
+
+        Assert.AreEqual(1u, root.Context.Header.FatSectorCount);
+
+        root.Delete("A");
+
+        // Extending B starts searching after its tail (sector 127); it must wrap around and reuse A's freed sectors
+        // without allocating a second FAT sector.
+        using (CfbStream b = root.OpenStream("B"))
+        {
+            b.Position = b.Length;
+            byte[] more = TestData.CreateByteArray(16 * 512);
+            b.Write(more, 0, more.Length);
+        }
+
+        Assert.AreEqual(1u, root.Context.Header.FatSectorCount);
+        Assert.IsTrue(root.Validate());
+    }
+
+    [TestMethod]
+    public void MiniFatAdd_WrapsAroundToReuseFreeEntriesBeforeStartIndex()
+    {
+        using var root = RootStorage.CreateInMemory(Version.V3);
+
+        // Fill MiniFAT sector 0 (128 mini-sectors): stream A uses 63, stream B uses 63, stream C occupies entries 126..127.
+        byte[] chunk = TestData.CreateByteArray(63 * 64);
+        using (CfbStream a = root.CreateStream("A"))
+            a.Write(chunk, 0, chunk.Length);
+        using (CfbStream b = root.CreateStream("B"))
+            b.Write(chunk, 0, chunk.Length);
+        using (CfbStream c = root.CreateStream("C"))
+            c.Write(TestData.CreateByteArray(2 * 64), 0, 2 * 64);
+
+        Assert.AreEqual(1u, root.Context.Header.MiniFatSectorCount);
+
+        root.Delete("A");
+
+        // Extending C starts searching after mini-sector 127; it must wrap around and reuse A's freed mini-sectors
+        // without allocating a second MiniFAT sector.
+        using (CfbStream c = root.OpenStream("C"))
+        {
+            c.Position = c.Length;
+            byte[] more = TestData.CreateByteArray(10 * 64);
+            c.Write(more, 0, more.Length);
+        }
+
+        Assert.AreEqual(1u, root.Context.Header.MiniFatSectorCount);
+        Assert.IsTrue(root.Validate());
+    }
+
+    [TestMethod]
+    public void MiniFatAdd_UpdatesHeaderWhenFirstMiniFatSectorIdIsFree()
+    {
+        using var root = RootStorage.CreateInMemory(Version.V3);
+        root.Context.Header.FirstMiniFatSectorId = SectorType.Free;
+
+        using (CfbStream stream = root.CreateStream("Mini"))
+            stream.Write([1, 2, 3, 4], 0, 4);
+
+        Assert.AreNotEqual(SectorType.Free, root.Context.Header.FirstMiniFatSectorId);
+        Assert.AreNotEqual(SectorType.EndOfChain, root.Context.Header.FirstMiniFatSectorId);
+        Assert.AreEqual(1u, root.Context.Header.MiniFatSectorCount);
+        Assert.IsTrue(root.Validate());
+    }
+
+    [TestMethod]
     [DataRow(1748)] // ~0.9 MB V3 file (6,991 entries)
     [DataRow(15000)] // ~7.7 MB V3 file (59,999 entries, exercises DIFAT-backed FAT sectors)
     public void CraftedDirectoryLayout_LinearReads(int directorySectors)
