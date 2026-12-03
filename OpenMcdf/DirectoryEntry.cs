@@ -29,10 +29,9 @@ internal sealed class DirectoryEntry : IEquatable<DirectoryEntry?>
 {
     internal const int Length = 128;
     internal const int NameFieldLength = 64;
+    internal const int TypeFieldOffset = NameFieldLength + sizeof(ushort);
     internal const int MaxNameLength = NameFieldLength / sizeof(char);
     internal const long MaxV3StreamLength = 0x80000000;
-
-    internal static readonly byte[] Unallocated = new byte[128];
 
     public uint Id { get; set; }
 
