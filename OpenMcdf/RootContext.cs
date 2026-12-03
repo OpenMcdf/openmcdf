@@ -260,6 +260,25 @@ internal sealed class RootContext : ContextBase, IDisposable
         Length = length;
     }
 
+    public void ReserveRangeLockSector()
+    {
+        if (Version is not Version.V4)
+            return;
+
+        Sector rangeLockSector = new(RangeLockSectorId, SectorSize);
+        Fat[RangeLockSectorId] = SectorType.EndOfChain;
+        if (Length < rangeLockSector.EndPosition)
+            Length = rangeLockSector.EndPosition;
+    }
+
+    public Sector GetNextAppendSector()
+    {
+        if (Version is Version.V4 && SectorCount == RangeLockSectorId)
+            ReserveRangeLockSector();
+
+        return new(SectorCount, SectorSize);
+    }
+
     void TrimBaseStream()
     {
         Sector lastUsedSector = Fat.GetLastUsedSector();

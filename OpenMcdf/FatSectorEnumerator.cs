@@ -191,7 +191,7 @@ internal sealed class FatSectorEnumerator : ContextBase, IEnumerator<Sector>
     {
         Header header = Context.Header;
         uint nextIndex = Context.Header.FatSectorCount;
-        Sector newFatSector = new(Context.SectorCount, Context.SectorSize);
+        Sector newFatSector = Context.GetNextAppendSector();
 
         CfbBinaryWriter writer = Context.Writer;
         writer.Position = newFatSector.Position;
