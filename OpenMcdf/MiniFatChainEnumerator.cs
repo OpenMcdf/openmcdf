@@ -117,6 +117,9 @@ internal sealed class MiniFatChainEnumerator : ContextBase, IEnumerator<uint>
             return false;
         }
 
+        if (startId > SectorType.Maximum)
+            throw new FileFormatException($"Invalid mini FAT sector ID: {startId:X8}.");
+
         hasFrontier = true;
         frontierIndex = 0;
         frontierCurrent = startId;
