@@ -62,7 +62,8 @@ public sealed class TransactedStreamTests
         stream.Position = SectorSize * 3 + 10;
         byte[] buffer = [1, 2, 3, 4];
         stream.Write(buffer, 0, buffer.Length);
-        Assert.AreEqual(SectorSize, stream.Length); // Length is that of the overlay, which only holds the dirty sector
+        Assert.AreEqual(SectorSize * 4, stream.Length);
+        Assert.AreEqual(SectorSize, stream.OverlayStream.Length);
 
         stream.Position = SectorSize * 3 + 10;
         byte[] actual = new byte[4];
@@ -73,10 +74,107 @@ public sealed class TransactedStreamTests
         // The span overload
         stream.Position = SectorSize * 5 + 10;
         stream.Write(buffer.AsSpan());
+        Assert.AreEqual(SectorSize * 6, stream.Length);
         stream.Position = SectorSize * 5 + 10;
         Assert.AreEqual(actual.Length, stream.Read(actual.AsSpan()));
         CollectionAssert.AreEqual(buffer, actual);
 #endif
+    }
+
+    [TestMethod]
+    public void ReadAcrossGapAndSectorBoundaries()
+    {
+        using var root = RootStorage.CreateInMemory();
+        byte[] original = TestData.CreateByteArray(SectorSize);
+        using TransactedStream stream = CreateStream(root, original);
+
+        // Write a dirty sector past an unwritten gap (sectors 1 and 2)
+        stream.Position = SectorSize * 3 + 4;
+        byte[] tail = [0xDE, 0xAD, 0xBE, 0xEF];
+        stream.Write(tail, 0, tail.Length);
+
+        byte[] expected = new byte[SectorSize * 4];
+        Array.Copy(original, 0, expected, 0, original.Length);
+        Array.Copy(tail, 0, expected, SectorSize * 3 + 4, tail.Length);
+
+        stream.Position = 0;
+        byte[] actualArray = new byte[expected.Length];
+        Assert.AreEqual(expected.Length, stream.Read(actualArray, 0, actualArray.Length));
+        CollectionAssert.AreEqual(expected, actualArray);
+
+#if !NETFRAMEWORK
+        stream.Position = 0;
+        byte[] actualSpan = new byte[expected.Length];
+        Assert.AreEqual(expected.Length, stream.Read(actualSpan.AsSpan()));
+        CollectionAssert.AreEqual(expected, actualSpan);
+#endif
+    }
+
+    [TestMethod]
+    public void WritePartialTrailingSectorPreservesExistingBytes()
+    {
+        using var root = RootStorage.CreateInMemory();
+        byte[] original = TestData.CreateByteArray(SectorSize + 100);
+        using TransactedStream stream = CreateStream(root, original);
+
+        stream.Position = SectorSize + 200;
+        byte[] patch = [1, 2, 3, 4];
+        stream.Write(patch, 0, patch.Length);
+
+        stream.Position = SectorSize;
+        byte[] sector = new byte[SectorSize];
+        Assert.AreEqual(SectorSize, stream.Read(sector, 0, sector.Length));
+
+        byte[] expected = new byte[SectorSize];
+        Array.Copy(original, SectorSize, expected, 0, 100);
+        Array.Copy(patch, 0, expected, 200, patch.Length);
+        CollectionAssert.AreEqual(expected, sector);
+    }
+
+    [TestMethod]
+    public void CommitResetsOverlayAndTrimsBaseStream()
+    {
+        using MemoryStream baseStream = new();
+        using (var root = RootStorage.Create(baseStream, Version.V3, StorageModeFlags.LeaveOpen | StorageModeFlags.Transacted))
+        {
+            using (CfbStream s = root.CreateStream("Big"))
+                s.Write(TestData.CreateByteArray(64 * 1024), 0, 64 * 1024);
+
+            root.Commit();
+            long sizeWithBig = baseStream.Length;
+            Assert.IsGreaterThan(64 * 1024, sizeWithBig);
+            Assert.IsFalse(root.Context.HasUncommittedChanges);
+
+            root.Delete("Big");
+            root.Commit();
+
+            Assert.IsLessThan(sizeWithBig, baseStream.Length);
+            Assert.IsFalse(root.Context.HasUncommittedChanges);
+            Assert.IsTrue(root.Validate());
+        }
+    }
+
+    [TestMethod]
+    public void CommitAndRevertResetOverlayLength()
+    {
+        using var root = RootStorage.CreateInMemory();
+        using TransactedStream stream = CreateStream(root, new byte[SectorSize * 2]);
+
+        stream.Position = 0;
+        stream.Write([1, 2, 3], 0, 3);
+        Assert.AreEqual(SectorSize, stream.OverlayStream.Length);
+        stream.Revert();
+        Assert.AreEqual(0, stream.OverlayStream.Length);
+        Assert.AreEqual(SectorSize * 2, stream.Length);
+
+        for (int i = 0; i < 3; i++)
+        {
+            stream.Position = 0;
+            stream.Write([(byte)(i + 1)], 0, 1);
+            Assert.AreEqual(SectorSize, stream.OverlayStream.Length);
+            stream.Commit();
+            Assert.AreEqual(0, stream.OverlayStream.Length);
+        }
     }
 
     [TestMethod]

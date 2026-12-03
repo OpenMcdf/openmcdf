@@ -10,6 +10,7 @@ internal sealed class TransactedStream : Stream
     readonly Stream originalStream;
     readonly Dictionary<uint, long> dirtySectorPositions = new();
     readonly byte[] buffer;
+    long length;
 
     RootContext Context => rootContextSite.Context;
 
@@ -19,6 +20,7 @@ internal sealed class TransactedStream : Stream
         this.originalStream = originalStream;
         OverlayStream = overlayStream;
         buffer = new byte[Context.SectorSize];
+        length = originalStream.Length;
     }
 
     protected override void Dispose(bool disposing)
@@ -42,7 +44,7 @@ internal sealed class TransactedStream : Stream
 
     public override bool CanWrite => true;
 
-    public override long Length => OverlayStream.Length;
+    public override long Length => length;
 
     public override long Position
     {
@@ -58,23 +60,37 @@ internal sealed class TransactedStream : Stream
     {
         ThrowHelper.ThrowIfStreamArgumentsAreInvalid(buffer, offset, count);
 
-        int read;
+        if (count == 0)
+            return 0;
+
         int totalRead = 0;
         do
         {
-            uint sectorId = GetFatChainIndexAndSectorOffset(originalStream.Position, out long sectorOffset);
-            int remainingFromSector = Context.SectorSize - (int)sectorOffset;
-            int localCount = Math.Min(count - totalRead, remainingFromSector);
+            long currentPosition = originalStream.Position;
+            if (currentPosition >= length)
+                break;
 
+            uint sectorId = GetFatChainIndexAndSectorOffset(currentPosition, out long sectorOffset);
+            int remainingFromSector = Context.SectorSize - (int)sectorOffset;
+            int localCount = (int)Math.Min(Math.Min(count - totalRead, remainingFromSector), length - currentPosition);
+
+            int read;
             if (dirtySectorPositions.TryGetValue(sectorId, out long overlayPosition))
             {
                 OverlayStream.Position = overlayPosition + sectorOffset;
                 read = OverlayStream.Read(buffer, offset + totalRead, localCount);
                 originalStream.Seek(read, SeekOrigin.Current);
             }
-            else
+            else if (currentPosition < originalStream.Length)
             {
                 read = originalStream.Read(buffer, offset + totalRead, localCount);
+            }
+            else
+            {
+                // Unwritten gap sector between originalStream.Length and a dirty sector beyond it
+                Array.Clear(buffer, offset + totalRead, localCount);
+                originalStream.Position = currentPosition + localCount;
+                read = localCount;
             }
 
             if (read == 0)
@@ -86,9 +102,27 @@ internal sealed class TransactedStream : Stream
         return totalRead;
     }
 
-    public override long Seek(long offset, SeekOrigin origin) => originalStream.Seek(offset, origin);
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        if (origin == SeekOrigin.End)
+            return originalStream.Seek(length + offset, SeekOrigin.Begin);
+
+        return originalStream.Seek(offset, origin);
+    }
 
     public override void SetLength(long value) => throw new NotSupportedException();
+
+    void CopyExistingSectorToOverlay(long sectorStart, long overlayPosition)
+    {
+        originalStream.Position = sectorStart;
+        int existingLength = (int)Math.Min(buffer.Length, originalStream.Length - sectorStart);
+        originalStream.ReadExactly(buffer, 0, existingLength);
+        if (existingLength < buffer.Length)
+            Array.Clear(buffer, existingLength, buffer.Length - existingLength);
+
+        OverlayStream.Position = overlayPosition;
+        OverlayStream.Write(buffer, 0, buffer.Length);
+    }
 
     public override void Write(byte[] buffer, int offset, int count)
     {
@@ -110,43 +144,51 @@ internal sealed class TransactedStream : Stream
             }
 
             long originalPosition = originalStream.Position;
-            if (added && localCount != Context.SectorSize && originalPosition < originalStream.Length)
-            {
-                // Copy the existing sector data
-                originalStream.Position = originalPosition - sectorOffset;
-                originalStream.ReadExactly(this.buffer, 0, this.buffer.Length);
-
-                OverlayStream.Position = overlayPosition;
-                OverlayStream.Write(this.buffer, 0, this.buffer.Length);
-            }
+            long sectorStart = originalPosition - sectorOffset;
+            if (added && localCount != Context.SectorSize && sectorStart < originalStream.Length)
+                CopyExistingSectorToOverlay(sectorStart, overlayPosition);
 
             OverlayStream.Position = overlayPosition + sectorOffset;
             OverlayStream.Write(buffer, offset + totalWritten, localCount);
             if (OverlayStream.Length < overlayPosition + Context.SectorSize)
                 OverlayStream.SetLength(overlayPosition + Context.SectorSize);
             originalStream.Position = originalPosition + localCount;
+            long sectorEnd = sectorStart + Context.SectorSize;
+            if (length < sectorEnd)
+                length = sectorEnd;
             totalWritten += localCount;
         }
     }
 
-    public void Commit()
+    public void Commit(long? targetLength = null)
     {
         foreach (KeyValuePair<uint, long> entry in dirtySectorPositions)
         {
+            long position = (long)entry.Key * Context.SectorSize;
+            if (targetLength.HasValue && position >= targetLength.Value)
+                continue;
+
             OverlayStream.Position = entry.Value;
             OverlayStream.ReadExactly(buffer, 0, buffer.Length);
 
-            originalStream.Position = entry.Key * Context.SectorSize;
+            originalStream.Position = position;
             originalStream.Write(buffer, 0, buffer.Length);
         }
 
+        if (targetLength.HasValue && originalStream.Length != targetLength.Value)
+            originalStream.SetLength(targetLength.Value);
+
         originalStream.Flush();
         dirtySectorPositions.Clear();
+        OverlayStream.SetLength(0);
+        length = originalStream.Length;
     }
 
     public void Revert()
     {
         dirtySectorPositions.Clear();
+        OverlayStream.SetLength(0);
+        length = originalStream.Length;
     }
 
 #if !NETSTANDARD2_0 && !NETFRAMEWORK
@@ -155,25 +197,46 @@ internal sealed class TransactedStream : Stream
 
     public override int Read(Span<byte> buffer)
     {
-        uint sectorId = (uint)Math.DivRem(originalStream.Position, Context.SectorSize, out long sectorOffset);
-        int remainingFromSector = Context.SectorSize - (int)sectorOffset;
-        int localCount = Math.Min(buffer.Length, remainingFromSector);
-        System.Diagnostics.Debug.Assert(localCount == buffer.Length);
+        if (buffer.Length == 0)
+            return 0;
 
-        Span<byte> slice = buffer[..localCount];
-        int read;
-        if (dirtySectorPositions.TryGetValue(sectorId, out long overlayPosition))
+        int totalRead = 0;
+        do
         {
-            OverlayStream.Position = overlayPosition + sectorOffset;
-            read = OverlayStream.Read(slice);
-            originalStream.Seek(read, SeekOrigin.Current);
-        }
-        else
-        {
-            read = originalStream.Read(slice);
-        }
+            long currentPosition = originalStream.Position;
+            if (currentPosition >= length)
+                break;
 
-        return read;
+            uint sectorId = (uint)Math.DivRem(currentPosition, Context.SectorSize, out long sectorOffset);
+            int remainingFromSector = Context.SectorSize - (int)sectorOffset;
+            int localCount = (int)Math.Min(Math.Min(buffer.Length - totalRead, remainingFromSector), length - currentPosition);
+
+            Span<byte> slice = buffer.Slice(totalRead, localCount);
+            int read;
+            if (dirtySectorPositions.TryGetValue(sectorId, out long overlayPosition))
+            {
+                OverlayStream.Position = overlayPosition + sectorOffset;
+                read = OverlayStream.Read(slice);
+                originalStream.Seek(read, SeekOrigin.Current);
+            }
+            else if (currentPosition < originalStream.Length)
+            {
+                read = originalStream.Read(slice);
+            }
+            else
+            {
+                slice.Clear();
+                originalStream.Position = currentPosition + localCount;
+                read = localCount;
+            }
+
+            if (read == 0)
+                break;
+
+            totalRead += read;
+        } while (totalRead < buffer.Length);
+
+        return totalRead;
     }
 
     public override void WriteByte(byte value) => this.WriteByteCore(value);
@@ -196,21 +259,18 @@ internal sealed class TransactedStream : Stream
             }
 
             long originalPosition = originalStream.Position;
-            if (added && localCount != Context.SectorSize && originalPosition < originalStream.Length)
-            {
-                // Copy the existing sector data
-                originalStream.Position = originalPosition - sectorOffset;
-                originalStream.ReadExactly(this.buffer);
-
-                OverlayStream.Position = overlayPosition;
-                OverlayStream.Write(this.buffer, 0, this.buffer.Length);
-            }
+            long sectorStart = originalPosition - sectorOffset;
+            if (added && localCount != Context.SectorSize && sectorStart < originalStream.Length)
+                CopyExistingSectorToOverlay(sectorStart, overlayPosition);
 
             OverlayStream.Position = overlayPosition + sectorOffset;
             OverlayStream.Write(buffer.Slice(totalWritten, localCount));
             if (OverlayStream.Length < overlayPosition + Context.SectorSize)
                 OverlayStream.SetLength(overlayPosition + Context.SectorSize);
             originalStream.Position = originalPosition + localCount;
+            long sectorEnd = sectorStart + Context.SectorSize;
+            if (length < sectorEnd)
+                length = sectorEnd;
             totalWritten += localCount;
         }
     }
