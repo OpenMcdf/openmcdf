@@ -54,7 +54,8 @@ internal sealed class MiniFatStream : Stream
         {
             try
             {
-                Flush();
+                if (!miniChain.IsHeadInvalidated)
+                    Flush();
             }
             finally
             {
@@ -66,12 +67,19 @@ internal sealed class MiniFatStream : Stream
         base.Dispose(disposing);
     }
 
+    void ThrowIfHeadInvalidated()
+    {
+        if (miniChain.IsHeadInvalidated)
+            throw new InvalidOperationException("The stream is no longer valid because its sector chain was truncated by another handle.");
+    }
+
     public override void Flush()
     {
         this.ThrowIfDisposed(isDisposed);
 
         if (isDirectoryEntryDirty)
         {
+            ThrowIfHeadInvalidated();
             Context.DirectoryEntries.UpdateDirectoryEntry(directoryEntryId, startSectorId, length);
             isDirectoryEntryDirty = false;
         }
@@ -191,6 +199,7 @@ internal sealed class MiniFatStream : Stream
             throw new ArgumentOutOfRangeException(nameof(value));
 
         this.ThrowIfDisposed(isDisposed);
+        ThrowIfHeadInvalidated();
 
         uint requiredChainLength = (uint)((value + Context.MiniSectorSize - 1) / Context.MiniSectorSize);
         if (value > ChainCapacity)
@@ -205,6 +214,7 @@ internal sealed class MiniFatStream : Stream
     public override void Write(byte[] buffer, int offset, int count)
     {
         this.ThrowIfDisposed(isDisposed);
+        ThrowIfHeadInvalidated();
 
         if (count == 0)
             return;
@@ -297,6 +307,7 @@ internal sealed class MiniFatStream : Stream
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         this.ThrowIfDisposed(isDisposed);
+        ThrowIfHeadInvalidated();
 
         if (buffer.Length == 0)
             return;
