@@ -246,7 +246,7 @@ internal sealed class DifatSectorEnumerator : ContextBase, IEnumerator<Sector>
 
     public void Add()
     {
-        Sector newDifatSector = new(Context.SectorCount, Context.SectorSize);
+        Sector newDifatSector = Context.GetNextAppendSector();
 
         Header header = Context.Header;
         CfbBinaryWriter writer = Context.Writer;

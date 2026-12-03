@@ -132,6 +132,22 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
         return true;
     }
 
+    private bool MoveToNextAllocatableFreeEntry(FatEnumerator fatEnumerator)
+    {
+        while (fatEnumerator.MoveNextFreeEntry())
+        {
+            if (Context.Version is Version.V4 && fatEnumerator.Current.Index == RootContext.RangeLockSectorId)
+            {
+                Context.ReserveRangeLockSector();
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Adds a new entry to the FAT.
     /// </summary>
@@ -141,7 +157,7 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
         ThrowHelper.ThrowIfSectorIdIsInvalid(startIndex);
 
         bool movedToFreeEntry = fatEnumerator.MoveTo(startIndex)
-            && fatEnumerator.MoveNextFreeEntry();
+            && MoveToNextAllocatableFreeEntry(fatEnumerator);
         if (!movedToFreeEntry)
         {
             uint newSectorId = fatSectorEnumerator.Add();
@@ -150,7 +166,7 @@ internal sealed class Fat : ContextBase, IEnumerable<FatEntry>, IDisposable
             bool ok = fatEnumerator.MoveTo(newSectorId);
             Debug.Assert(ok);
 
-            ok = fatEnumerator.MoveNextFreeEntry();
+            ok = MoveToNextAllocatableFreeEntry(fatEnumerator);
             Debug.Assert(ok);
         }
 

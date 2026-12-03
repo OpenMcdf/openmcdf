@@ -1058,17 +1058,34 @@ public sealed class RootStorageTests
     {
         RecyclableMemoryStreamManager manager = new();
         using RecyclableMemoryStream baseStream = new(manager);
-        baseStream.Capacity64 = RootContext.RangeLockSectorOffset;
+        baseStream.Capacity64 = RootContext.RangeLockSectorOffset + 4096L * 4;
 
         using var rootStorage = RootStorage.Create(baseStream, Version.V4);
+        byte[] buffer = TestData.CreateByteArray(4096);
+        long writtenLength = 0;
         using (CfbStream stream = rootStorage.CreateStream("Test"))
         {
-            byte[] buffer = TestData.CreateByteArray(4096);
-            while (baseStream.Length <= RootContext.RangeLockSectorOffset)
+            while (baseStream.Length <= RootContext.RangeLockSectorOffset + 4096L * 4)
+            {
                 stream.Write(buffer, 0, buffer.Length);
+                writtenLength += buffer.Length;
+            }
         }
 
+        Assert.AreEqual(SectorType.EndOfChain, rootStorage.Context.Fat[RootContext.RangeLockSectorId]);
         Assert.IsTrue(rootStorage.Validate());
+
+        using (CfbStream stream = rootStorage.OpenStream("Test"))
+        {
+            Assert.AreEqual(writtenLength, stream.Length);
+            stream.Position = writtenLength - buffer.Length * 4;
+            byte[] readBuffer = new byte[buffer.Length];
+            for (int i = 0; i < 4; i++)
+            {
+                stream.ReadExactly(readBuffer, 0, readBuffer.Length);
+                CollectionAssert.AreEqual(buffer, readBuffer);
+            }
+        }
 
         rootStorage.Delete("Test");
         rootStorage.Flush();
